@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::audit::{self, ClaimedEntry, Snapshot};
-use crate::sim::{ApplyOutcome, Command};
+use crate::sim::{ApplyOutcome, Command, Engine};
 
 /// Thread-safe SQLite store. A single connection guarded by a mutex keeps
 /// writes serialised and ordering deterministic without an external queue.
@@ -43,8 +43,14 @@ pub struct SessionRecord {
 
 impl Store {
     /// Open (and migrate) a store at `path`. Use `":memory:"` for tests.
+    ///
+    /// Migration is idempotent and transactional: a legacy `sessions` table
+    /// that predates the `head_chain` / `command_total` columns is upgraded in
+    /// place, and the trustworthy anchor for every existing session is
+    /// **recomputed** from its `seed` and arrival-ordered raw commands rather
+    /// than filled with an unverifiable default.
     pub fn open(path: &str) -> rusqlite::Result<Self> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         // WAL + synchronous=FULL: durable, crash-safe local writes.
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
@@ -77,9 +83,110 @@ impl Store {
             );
             "#,
         )?;
+        // `CREATE TABLE IF NOT EXISTS` above is a no-op when `sessions` already
+        // exists, so a pre-existing legacy table keeps its old (narrower) shape.
+        // Detect and repair that here.
+        Self::migrate_session_anchor_columns(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// Idempotently add the `head_chain` / `command_total` columns to a legacy
+    /// `sessions` table and backfill a verifiable anchor for existing rows.
+    ///
+    /// Runs entirely inside a single transaction so an interrupted upgrade
+    /// leaves the database untouched. On an up-to-date (or freshly created)
+    /// database both columns already exist and this is a cheap no-op, which is
+    /// what makes repeated opens / repeated migrations safe.
+    fn migrate_session_anchor_columns(conn: &mut Connection) -> rusqlite::Result<()> {
+        // Which anchor columns does `sessions` currently have?
+        let (mut have_head, mut have_total) = (false, false);
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
+            // table_info columns: cid, name, type, notnull, dflt_value, pk.
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for r in rows {
+                match r?.as_str() {
+                    "head_chain" => have_head = true,
+                    "command_total" => have_total = true,
+                    _ => {}
+                }
+            }
+        }
+        if have_head && have_total {
+            return Ok(()); // Already migrated (or fresh schema): nothing to do.
+        }
+
+        let tx = conn.transaction()?;
+        if !have_head {
+            tx.execute(
+                "ALTER TABLE sessions ADD COLUMN head_chain TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        if !have_total {
+            tx.execute(
+                "ALTER TABLE sessions ADD COLUMN command_total INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+
+        // Backfill: recompute the trustworthy anchor for every existing session
+        // from its seed + arrival-ordered raw commands (never trusting stored
+        // derived columns or a default). We replay the raw commands to obtain
+        // the honest accepted/outcome/post_hash, and chain over the *stored*
+        // `cmd_json` bytes so the committed head lines up exactly with what
+        // `verify_session` recomputes from the stored rows of an honest log.
+        let sessions: Vec<(String, i64)> = {
+            let mut stmt = tx.prepare("SELECT id, seed FROM sessions")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            let mut v = Vec::new();
+            for r in rows {
+                v.push(r?);
+            }
+            v
+        };
+        for (id, seed) in sessions {
+            // Stored raw command rows, in arrival order — the trusted input.
+            let raw_rows: Vec<(i64, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT arrival, cmd_json FROM commands
+                     WHERE session_id = ?1 ORDER BY arrival ASC",
+                )?;
+                let rows =
+                    stmt.query_map(params![id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                let mut v = Vec::new();
+                for r in rows {
+                    v.push(r?);
+                }
+                v
+            };
+
+            let mut engine = Engine::new(seed as u64);
+            let mut head = audit::chain_genesis(seed as u64);
+            for (arrival, cmd_json) in &raw_rows {
+                let cmd: Command = serde_json::from_str(cmd_json).unwrap();
+                let outcome = engine.apply(&cmd);
+                let post_hash = engine.state.state_hash();
+                let accepted = matches!(outcome, ApplyOutcome::Accepted { .. });
+                let outcome_json = serde_json::to_string(&outcome).unwrap();
+                head = audit::chain_step(
+                    &head,
+                    *arrival,
+                    cmd_json,
+                    accepted,
+                    &outcome_json,
+                    &post_hash,
+                );
+            }
+            tx.execute(
+                "UPDATE sessions SET head_chain = ?1, command_total = ?2 WHERE id = ?3",
+                params![head, raw_rows.len() as i64, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// The largest numeric ordinal among existing `s%08d` session ids, or 0 if
