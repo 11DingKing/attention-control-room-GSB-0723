@@ -62,10 +62,11 @@ fn recovers_identical_state_after_crash() {
         store.create_session("s1", seed, 0).unwrap();
         live_hash = live_apply(&store, "s1", seed, &cmds);
 
-        // Persist a snapshot of the live engine too.
+        // Persist a snapshot of the live engine too. State is rebuilt by
+        // replaying the *raw* arrival log; the engine re-rejects duplicates.
         let record = store.load_session("s1").unwrap().unwrap();
         let mut e = Engine::new(record.seed);
-        for c in &record.accepted {
+        for c in &record.arrivals {
             e.apply(c);
         }
         let snap = Snapshot::capture(&e);
@@ -79,20 +80,25 @@ fn recovers_identical_state_after_crash() {
         let record = store.load_session("s1").unwrap().unwrap();
         assert_eq!(record.seed, seed);
 
-        // Rebuild deterministically from accepted commands.
+        // Rebuild deterministically by replaying raw arrivals (the duplicate
+        // is re-rejected by the engine, so it never pollutes state).
         let mut e = Engine::new(record.seed);
-        for c in &record.accepted {
-            let o = e.apply(c);
-            assert!(matches!(o, ApplyOutcome::Accepted { .. }));
+        let mut accepted = 0u64;
+        for c in &record.arrivals {
+            if let ApplyOutcome::Accepted { .. } = e.apply(c) {
+                accepted += 1;
+            }
         }
         let recovered = e.state.state_hash();
         assert_eq!(recovered, live_hash, "recovered hash must match pre-crash hash");
 
-        // The duplicate seq must NOT have been recorded as accepted.
-        assert_eq!(record.accepted.len(), 4);
+        // 5 raw arrivals, 4 accepted (the duplicate seq is rejected).
+        assert_eq!(record.arrivals.len(), 5);
+        assert_eq!(accepted, 4);
+        assert_eq!(record.command_total, 5);
 
-        // Snapshot restore must also match.
-        let snap = store.load_snapshot("s1", record.accepted.len() as u64).unwrap().unwrap();
+        // Snapshot restore must also match the recovered state.
+        let snap = store.load_snapshot("s1", accepted).unwrap().unwrap();
         let restored = snap.restore().unwrap();
         assert_eq!(restored.state.state_hash(), recovered);
     }
@@ -125,7 +131,7 @@ fn resuming_after_partial_write_is_consistent() {
         after_second = {
             let record = store.load_session("s2").unwrap().unwrap();
             let mut e = Engine::new(record.seed);
-            for c in &record.accepted {
+            for c in &record.arrivals {
                 e.apply(c);
             }
             let mut arrival = store.command_count("s2").unwrap();

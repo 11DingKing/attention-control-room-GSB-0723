@@ -128,6 +128,15 @@ impl Engine {
                                 reason: RejectReason::Unauthorized,
                             };
                         }
+                        // Re-operating a stimulus that was already classified,
+                        // waited, or closed is rejected without mutating state.
+                        // (Repeated decoy presses stay valid while the decoy is
+                        // still Pending — it only becomes resolved once closed.)
+                        if self.state.outcome_of(id) != Some(super::state::Outcome::Pending) {
+                            return ApplyOutcome::Rejected {
+                                reason: RejectReason::AlreadyResolved,
+                            };
+                        }
                         Some(s)
                     }
                     None => {

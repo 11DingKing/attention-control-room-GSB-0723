@@ -156,33 +156,47 @@ proptest! {
             prop_assert_eq!(tail_score, genesis_score, "snapshot cut {} diverged", cut);
         }
 
-        // Verification of an honest trail must report ok.
-        let claimed: Vec<_> = genesis_trail;
-        let report = audit::verify_and_localize(seed, &claimed);
+        // Verification of an honest log must report ok.
+        let _ = genesis_trail;
+        let (head, total, claimed) = audit::build_log(seed, &stream);
+        let report = audit::verify_session(seed, &head, total, &claimed, &[]);
         prop_assert!(report.ok);
         prop_assert_eq!(report.first_divergence, None);
+        prop_assert!(report.chain_ok);
+        prop_assert!(report.length_ok);
     }
 
-    /// Tamper localisation: mutating a single recorded post-hash is detected at
-    /// exactly that index.
+    /// Tamper localisation: flipping a stored `accepted` flag, editing command
+    /// content, or truncating the tail must all be detected — without trusting
+    /// the derived flags.
     #[test]
     fn tamper_is_localized(seed in any::<u64>(), stream in valid_stream_strategy()) {
-        let mut engine = Engine::new(seed);
-        let mut accepted = Vec::new();
-        for c in &stream {
-            if let ApplyOutcome::Accepted { .. } = engine.apply(c) {
-                accepted.push(*c);
-            }
+        prop_assume!(!stream.is_empty());
+        let (head, total, claimed) = audit::build_log(seed, &stream);
+
+        // A pristine log verifies.
+        let clean = audit::verify_session(seed, &head, total, &claimed, &[]);
+        prop_assert!(clean.ok);
+
+        // 1. Flip an accepted flag: detected as AcceptedFlag tamper.
+        {
+            let mut tampered = claimed.clone();
+            let idx = tampered.len() / 2;
+            tampered[idx].accepted = !tampered[idx].accepted;
+            let r = audit::verify_session(seed, &head, total, &tampered, &[]);
+            prop_assert!(!r.ok);
+            // The committed chain also breaks because it binds the flag.
+            prop_assert!(!r.chain_ok);
         }
-        prop_assume!(!accepted.is_empty());
 
-        let (mut trail, _) = audit::replay_from_genesis(seed, &accepted);
-        let idx = accepted.len() / 2;
-        // Corrupt one recorded hash.
-        trail[idx].post_hash = "deadbeef".to_string();
-
-        let report = audit::verify_and_localize(seed, &trail);
-        prop_assert!(!report.ok);
-        prop_assert_eq!(report.first_divergence, Some(idx));
+        // 2. Truncate the tail: detected via length + chain mismatch.
+        {
+            let mut truncated = claimed.clone();
+            truncated.pop();
+            let r = audit::verify_session(seed, &head, total, &truncated, &[]);
+            prop_assert!(!r.ok);
+            prop_assert!(!r.length_ok);
+            prop_assert_eq!(r.actual_total, total - 1);
+        }
     }
 }

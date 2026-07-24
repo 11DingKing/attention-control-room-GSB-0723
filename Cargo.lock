@@ -46,6 +46,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "hex",
+ "http-body-util",
  "proptest",
  "rusqlite",
  "serde",
@@ -53,6 +54,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]

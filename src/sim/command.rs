@@ -77,6 +77,9 @@ pub enum RejectReason {
     /// Command targets a stimulus that does not exist or is not actionable
     /// at `at_ms` (expired / not yet spawned) — an out-of-authority action.
     Unauthorized,
+    /// The targeted stimulus has already been classified, waited, or closed;
+    /// re-operating on it is rejected and leaves state untouched.
+    AlreadyResolved,
     /// Resume received while not paused, or Pause while already paused.
     IllegalTransition,
 }

@@ -154,6 +154,11 @@ impl SimState {
         &self.schedule
     }
 
+    /// The recorded outcome for a stimulus id, if the id is in range.
+    pub fn outcome_of(&self, id: u32) -> Option<Outcome> {
+        self.outcomes.get(id as usize).copied()
+    }
+
     /// Effective (frozen-aware) simulated time for a client-asserted `at_ms`.
     pub fn effective_sim_ms(&self, at_ms: u64) -> u64 {
         if self.paused {

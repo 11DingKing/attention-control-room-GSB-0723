@@ -2,15 +2,23 @@
 //! synchronous, ordered writes to a local SQLite database.
 //!
 //! Crash recovery is trivial by construction: a session is `seed` + the ordered
-//! list of *accepted* commands. On restart we reload those and deterministically
-//! rebuild the live engine, guaranteeing the recovered state hash equals the
-//! pre-crash hash.
+//! list of *raw* arrival commands. On restart we reload those and
+//! deterministically replay them to rebuild the live engine, guaranteeing the
+//! recovered state hash equals the pre-crash hash.
+//!
+//! Tamper evidence: alongside the raw command log we maintain, at the session
+//! level, a committed rolling **hash chain** and a **command total**. Those two
+//! values are the audit anchor — the full-session verifier re-derives every
+//! accepted/outcome/post-hash from the raw commands and cross-checks them, then
+//! confirms the recomputed chain and length match the committed anchor. That
+//! catches accepted-flag tampering, command-content edits and tail truncation
+//! even though the per-row derived columns themselves are never trusted.
 
 use std::sync::Mutex;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::audit::{Snapshot, TrailEntry};
+use crate::audit::{self, ClaimedEntry, Snapshot};
 use crate::sim::{ApplyOutcome, Command};
 
 /// Thread-safe SQLite store. A single connection guarded by a mutex keeps
@@ -19,13 +27,18 @@ pub struct Store {
     conn: Mutex<Connection>,
 }
 
-/// Everything needed to reconstruct a live session in memory.
+/// Everything needed to reconstruct or audit a session.
 pub struct SessionRecord {
     pub seed: u64,
-    /// Accepted commands in acceptance (seq) order.
-    pub accepted: Vec<Command>,
-    /// The full audit trail (accepted and rejected) in arrival order.
-    pub trail: Vec<TrailEntry>,
+    /// Committed rolling chain hash (the tamper-evidence anchor).
+    pub head_chain: String,
+    /// Committed number of arrival records (detects tail truncation).
+    pub command_total: i64,
+    /// Raw commands in arrival order, exactly as submitted (never trusted for
+    /// their derived effect, only replayed).
+    pub arrivals: Vec<Command>,
+    /// The per-row derived values the DB *claims* (untrusted).
+    pub claimed: Vec<ClaimedEntry>,
 }
 
 impl Store {
@@ -38,9 +51,11 @@ impl Store {
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS sessions (
-                id         TEXT PRIMARY KEY,
-                seed       INTEGER NOT NULL,
-                created_ms INTEGER NOT NULL
+                id            TEXT PRIMARY KEY,
+                seed          INTEGER NOT NULL,
+                created_ms    INTEGER NOT NULL,
+                head_chain    TEXT NOT NULL DEFAULT '',
+                command_total INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS commands (
                 session_id TEXT NOT NULL,
@@ -67,14 +82,47 @@ impl Store {
         })
     }
 
-    /// Persist a new session.
+    /// The largest numeric ordinal among existing `s%08d` session ids, or 0 if
+    /// none. Used to seed a restart-safe id counter so freshly generated ids
+    /// never collide with records already in SQLite.
+    pub fn max_session_ordinal(&self) -> rusqlite::Result<u64> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id FROM sessions")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut max = 0u64;
+        for r in rows {
+            let id = r?;
+            if let Some(n) = id.strip_prefix('s').and_then(|d| d.parse::<u64>().ok()) {
+                max = max.max(n);
+            }
+        }
+        Ok(max)
+    }
+
+    /// Persist a new session. Fails (UNIQUE violation) if `id` already exists,
+    /// which the caller uses to detect and skip collisions.
     pub fn create_session(&self, id: &str, seed: u64, created_ms: i64) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap();
+        // The genesis chain commits the seed so an empty session already has a
+        // non-trivial, seed-bound anchor.
+        let genesis = audit::chain_genesis(seed);
         conn.execute(
-            "INSERT INTO sessions (id, seed, created_ms) VALUES (?1, ?2, ?3)",
-            params![id, seed as i64, created_ms],
+            "INSERT INTO sessions (id, seed, created_ms, head_chain, command_total)
+             VALUES (?1, ?2, ?3, ?4, 0)",
+            params![id, seed as i64, created_ms, genesis],
         )?;
         Ok(())
+    }
+
+    /// Whether a session id already exists.
+    pub fn session_exists(&self, id: &str) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
     }
 
     /// Fetch a session's seed.
@@ -90,7 +138,8 @@ impl Store {
         Ok(seed.map(|s| s as u64))
     }
 
-    /// Append one processed command (accepted or rejected) to the durable log.
+    /// Append one processed command (accepted or rejected) to the durable log
+    /// and advance the committed hash chain / command total atomically.
     pub fn append_command(
         &self,
         session_id: &str,
@@ -99,9 +148,20 @@ impl Store {
         outcome: &ApplyOutcome,
         post_hash: &str,
     ) -> rusqlite::Result<()> {
-        let accepted = matches!(outcome, ApplyOutcome::Accepted { .. }) as i64;
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let accepted = matches!(outcome, ApplyOutcome::Accepted { .. });
+        let cmd_json = serde_json::to_string(cmd).unwrap();
+        let outcome_json = serde_json::to_string(outcome).unwrap();
+
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        // Read current committed chain head.
+        let prev: String = tx.query_row(
+            "SELECT head_chain FROM sessions WHERE id = ?1",
+            params![session_id],
+            |r| r.get(0),
+        )?;
+        let next = audit::chain_step(&prev, arrival, &cmd_json, accepted, &outcome_json, post_hash);
+        tx.execute(
             "INSERT INTO commands
                 (session_id, arrival, seq, at_ms, cmd_json, accepted, outcome_json, post_hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -110,12 +170,18 @@ impl Store {
                 arrival,
                 cmd.seq as i64,
                 cmd.at_ms as i64,
-                serde_json::to_string(cmd).unwrap(),
-                accepted,
-                serde_json::to_string(outcome).unwrap(),
+                cmd_json,
+                accepted as i64,
+                outcome_json,
                 post_hash,
             ],
         )?;
+        tx.execute(
+            "UPDATE sessions SET head_chain = ?1, command_total = command_total + 1
+             WHERE id = ?2",
+            params![next, session_id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -186,45 +252,58 @@ impl Store {
         Ok(out)
     }
 
-    /// Reload everything needed to rebuild a live session (crash recovery).
+    /// Reload everything needed to rebuild or audit a session.
     pub fn load_session(&self, session_id: &str) -> rusqlite::Result<Option<SessionRecord>> {
-        let seed = match self.session_seed(session_id)? {
-            Some(s) => s,
+        let conn = self.conn.lock().unwrap();
+        let head: Option<(i64, String, i64)> = conn
+            .query_row(
+                "SELECT seed, head_chain, command_total FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let (seed, head_chain, command_total) = match head {
+            Some(h) => h,
             None => return Ok(None),
         };
-        let conn = self.conn.lock().unwrap();
+
         let mut stmt = conn.prepare(
-            "SELECT cmd_json, outcome_json, post_hash, accepted
+            "SELECT arrival, cmd_json, outcome_json, post_hash, accepted
              FROM commands WHERE session_id = ?1 ORDER BY arrival ASC",
         )?;
         let rows = stmt.query_map(params![session_id], |r| {
             Ok((
-                r.get::<_, String>(0)?,
+                r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
             ))
         })?;
 
-        let mut accepted = Vec::new();
-        let mut trail = Vec::new();
+        let mut arrivals = Vec::new();
+        let mut claimed = Vec::new();
         for row in rows {
-            let (cmd_json, outcome_json, post_hash, is_accepted) = row?;
+            let (arrival, cmd_json, outcome_json, post_hash, is_accepted) = row?;
             let command: Command = serde_json::from_str(&cmd_json).unwrap();
             let outcome: ApplyOutcome = serde_json::from_str(&outcome_json).unwrap();
-            if is_accepted != 0 {
-                accepted.push(command);
-            }
-            trail.push(TrailEntry {
+            arrivals.push(command);
+            claimed.push(ClaimedEntry {
+                arrival,
                 command,
+                cmd_json,
+                accepted: is_accepted != 0,
                 outcome,
+                outcome_json,
                 post_hash,
             });
         }
         Ok(Some(SessionRecord {
-            seed,
-            accepted,
-            trail,
+            seed: seed as u64,
+            head_chain,
+            command_total,
+            arrivals,
+            claimed,
         }))
     }
 }

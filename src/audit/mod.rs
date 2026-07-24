@@ -1,14 +1,22 @@
-//! Replay, snapshotting and tamper-localisation on top of the deterministic
-//! engine.
+//! Replay, snapshotting and **trustless** tamper detection on top of the
+//! deterministic engine.
 //!
-//! A session is fully described by its `seed` plus the ordered list of accepted
-//! commands. From that we can:
+//! A session is fully described by its `seed` plus the ordered list of *raw*
+//! arrival commands. From that we can:
 //!   * replay from scratch or from any snapshot,
-//!   * verify a full session (recompute every intermediate hash),
-//!   * localise tampering (find the first command index whose post-state hash
-//!     diverges from a recorded hash chain).
+//!   * **re-derive** every command's `accepted`/`outcome`/`post_hash` from the
+//!     raw commands — never trusting the derived columns SQLite happens to hold,
+//!   * detect and localise tampering: flipped `accepted` flags, edited command
+//!     content, truncated tails and corrupted/inconsistent snapshots.
+//!
+//! Trust anchor: a rolling **hash chain** (`chain_genesis` + `chain_step`) is
+//! committed at the session level on every append. It binds `arrival`, the raw
+//! `cmd_json`, the `accepted` flag, the `outcome_json` and the `post_hash`
+//! together, so any change to any stored byte — or any dropped tail row —
+//! breaks the chain and is caught even before per-row replay localises it.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::sim::{ApplyOutcome, Command, Engine, Score, SimState};
 
@@ -48,12 +56,28 @@ impl Snapshot {
     }
 }
 
-/// One entry in a session's audit trail.
+/// One entry in a session's audit trail (the *honest*, recomputed view).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TrailEntry {
     pub command: Command,
     pub outcome: ApplyOutcome,
     /// State hash immediately after processing this command.
+    pub post_hash: String,
+}
+
+/// One row of what the database *claims* about a processed command. These
+/// derived fields are treated as **untrusted** input to verification.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClaimedEntry {
+    pub arrival: i64,
+    /// The raw command, re-parsed. This is what we actually replay.
+    pub command: Command,
+    /// The exact stored JSON of the command (used for chain recomputation so
+    /// even a semantically-equal but byte-different edit is caught).
+    pub cmd_json: String,
+    pub accepted: bool,
+    pub outcome: ApplyOutcome,
+    pub outcome_json: String,
     pub post_hash: String,
 }
 
@@ -67,6 +91,92 @@ pub enum ReplayError {
     SnapshotSeqMismatch { snapshot_seq: u64 },
 }
 
+// ------------------------- Hash chain -------------------------
+
+fn sha_hex(parts: &[&[u8]]) -> String {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p);
+    }
+    hex::encode(h.finalize())
+}
+
+/// Genesis link of a session's commit chain, binding the seed.
+pub fn chain_genesis(seed: u64) -> String {
+    sha_hex(&[b"acr-chain-v1|genesis|", &seed.to_le_bytes()])
+}
+
+/// Advance the commit chain by one processed command. Binds every stored field
+/// so any later mutation to any of them breaks the chain.
+pub fn chain_step(
+    prev: &str,
+    arrival: i64,
+    cmd_json: &str,
+    accepted: bool,
+    outcome_json: &str,
+    post_hash: &str,
+) -> String {
+    sha_hex(&[
+        prev.as_bytes(),
+        b"|",
+        &arrival.to_le_bytes(),
+        b"|",
+        cmd_json.as_bytes(),
+        b"|",
+        &[accepted as u8],
+        b"|",
+        outcome_json.as_bytes(),
+        b"|",
+        post_hash.as_bytes(),
+    ])
+}
+
+/// Recompute the committed chain head from a sequence of claimed rows.
+pub fn recompute_chain(seed: u64, claimed: &[ClaimedEntry]) -> String {
+    let mut head = chain_genesis(seed);
+    for e in claimed {
+        head = chain_step(
+            &head,
+            e.arrival,
+            &e.cmd_json,
+            e.accepted,
+            &e.outcome_json,
+            &e.post_hash,
+        );
+    }
+    head
+}
+
+/// Build the honest claimed-entry log plus the committed anchor
+/// (`head_chain`, `command_total`) from raw arrival commands — mirroring
+/// exactly what the [`crate::store::Store`] persists live. Handy for tests and
+/// offline auditing.
+pub fn build_log(seed: u64, arrivals: &[Command]) -> (String, i64, Vec<ClaimedEntry>) {
+    let mut engine = Engine::new(seed);
+    let mut head = chain_genesis(seed);
+    let mut claimed = Vec::with_capacity(arrivals.len());
+    for (i, cmd) in arrivals.iter().enumerate() {
+        let outcome = engine.apply(cmd);
+        let post_hash = engine.state.state_hash();
+        let accepted = matches!(outcome, ApplyOutcome::Accepted { .. });
+        let cmd_json = serde_json::to_string(cmd).unwrap();
+        let outcome_json = serde_json::to_string(&outcome).unwrap();
+        head = chain_step(&head, i as i64, &cmd_json, accepted, &outcome_json, &post_hash);
+        claimed.push(ClaimedEntry {
+            arrival: i as i64,
+            command: *cmd,
+            cmd_json,
+            accepted,
+            outcome,
+            outcome_json,
+            post_hash,
+        });
+    }
+    (head, arrivals.len() as i64, claimed)
+}
+
+// ------------------------- Replay -------------------------
+
 /// Deterministically replay `commands` from a fresh session for `seed`,
 /// returning the full audit trail and final score.
 pub fn replay_from_genesis(seed: u64, commands: &[Command]) -> (Vec<TrailEntry>, Score) {
@@ -76,8 +186,9 @@ pub fn replay_from_genesis(seed: u64, commands: &[Command]) -> (Vec<TrailEntry>,
 
 /// Replay the tail of a command stream starting from a snapshot.
 ///
-/// `commands` must be the *full* accepted stream; only those with
-/// `seq > snapshot.after_seq` are (re)applied on top of the restored state.
+/// `commands` here are the *raw arrival* commands; the engine itself decides
+/// which are accepted, so passing the full arrival list is safe — already
+/// applied ones (seq <= after_seq) are filtered out and the rest re-applied.
 pub fn replay_from_snapshot(
     snapshot: &Snapshot,
     commands: &[Command],
@@ -101,67 +212,165 @@ fn run(engine: &mut Engine, commands: &[Command]) -> (Vec<TrailEntry>, Score) {
             post_hash: engine.state.state_hash(),
         });
     }
-    let score = engine.state.finalize();
+    // Score is computed on a clone so finalisation never pollutes live state.
+    let score = engine.state.clone().finalize();
     (trail, score)
 }
 
-/// The result of verifying a claimed hash chain against a fresh replay.
+// ------------------------- Verification -------------------------
+
+/// Classification of the first anomaly found for a command row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowTamper {
+    /// The stored `accepted` flag disagrees with the honest re-derivation.
+    AcceptedFlag,
+    /// The stored outcome disagrees with the honest re-derivation.
+    Outcome,
+    /// The stored command content is inconsistent with the stored post-hash /
+    /// outcome (its bytes were edited after the fact), or the post-hash itself
+    /// was altered.
+    CommandOrPostHash,
+}
+
+/// Per-snapshot verification result.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SnapshotReport {
+    pub after_seq: u64,
+    /// The snapshot's self-recorded hash matches a rehash of its state.
+    pub self_consistent: bool,
+    /// The snapshot state matches the honest replay at `after_seq`.
+    pub matches_replay: bool,
+}
+
+/// The result of a full, trustless session verification.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VerifyReport {
+    /// Overall verdict: everything checks out.
     pub ok: bool,
-    /// Index (0-based, into the command stream) of the first divergence, if any.
+    /// Committed-length matches the number of stored rows.
+    pub length_ok: bool,
+    /// Recomputed commit chain matches the committed head.
+    pub chain_ok: bool,
+    /// Committed vs actual row counts (detects tail truncation / extension).
+    pub committed_total: i64,
+    pub actual_total: i64,
+    /// Committed chain head and what we recomputed from stored rows.
+    pub committed_head: String,
+    pub recomputed_head: String,
+    /// First row index (arrival order) whose honest re-derivation diverges from
+    /// the stored claim, if any.
     pub first_divergence: Option<usize>,
-    /// The command whose post-state first diverged, if any.
-    pub diverging_command: Option<Command>,
-    pub expected_hash: Option<String>,
-    pub actual_hash: Option<String>,
-    /// Recomputed final score from the honest replay.
+    /// Classification of that first divergence.
+    pub tamper: Option<RowTamper>,
+    /// Per-snapshot results.
+    pub snapshots: Vec<SnapshotReport>,
+    /// Honest final score and state hash recomputed purely from raw commands.
     pub recomputed_score: Score,
-    /// Final state hash from the honest replay.
     pub final_hash: String,
 }
 
-/// Verify a session and localise tampering.
+/// Verify a whole session without trusting any derived database column.
 ///
-/// `claimed` is the recorded audit trail (command + post-hash). We re-run the
-/// commands honestly and compare each post-hash; the first mismatch localises
-/// the tamper to a specific command index.
-pub fn verify_and_localize(seed: u64, claimed: &[TrailEntry]) -> VerifyReport {
-    let commands: Vec<Command> = claimed.iter().map(|e| e.command).collect();
-    let (honest, score) = replay_from_genesis(seed, &commands);
+/// * `arrivals` and `claimed` must be in matching arrival order.
+/// * `committed_head` / `committed_total` are the session-level trust anchor.
+/// * `snapshots` are cross-checked against the honest replay.
+pub fn verify_session(
+    seed: u64,
+    committed_head: &str,
+    committed_total: i64,
+    claimed: &[ClaimedEntry],
+    snapshots: &[Snapshot],
+) -> VerifyReport {
+    // 1. Length / truncation check.
+    let actual_total = claimed.len() as i64;
+    let length_ok = actual_total == committed_total;
 
+    // 2. Recompute the commit chain over the stored rows.
+    let recomputed_head = recompute_chain(seed, claimed);
+    let chain_ok = recomputed_head == committed_head && length_ok;
+
+    // 3. Honest replay from raw commands — the ground truth for accepted/outcome
+    //    and post-hash. We DO NOT read the claimed derived fields here.
+    let raw: Vec<Command> = claimed.iter().map(|e| e.command).collect();
+    let (honest, score) = replay_from_genesis(seed, &raw);
+
+    // 4. Row-by-row divergence localisation & classification.
     let mut first_divergence = None;
-    let mut diverging_command = None;
-    let mut expected_hash = None;
-    let mut actual_hash = None;
-
+    let mut tamper = None;
     for (i, (c, h)) in claimed.iter().zip(honest.iter()).enumerate() {
+        let honest_accepted = matches!(h.outcome, ApplyOutcome::Accepted { .. });
+        if c.accepted != honest_accepted {
+            first_divergence = Some(i);
+            tamper = Some(RowTamper::AcceptedFlag);
+            break;
+        }
+        if c.outcome != h.outcome {
+            first_divergence = Some(i);
+            tamper = Some(RowTamper::Outcome);
+            break;
+        }
         if c.post_hash != h.post_hash {
             first_divergence = Some(i);
-            diverging_command = Some(h.command);
-            expected_hash = Some(h.post_hash.clone());
-            actual_hash = Some(c.post_hash.clone());
+            tamper = Some(RowTamper::CommandOrPostHash);
             break;
         }
     }
 
-    // A length mismatch is also a divergence (truncated / padded trail).
-    if first_divergence.is_none() && claimed.len() != honest.len() {
-        first_divergence = Some(claimed.len().min(honest.len()));
-    }
+    // 5. Snapshot cross-check against the honest replay.
+    let genesis_hash = Engine::new(seed).state.state_hash();
+    let snapshot_reports: Vec<SnapshotReport> = snapshots
+        .iter()
+        .map(|s| {
+            let self_consistent = Engine::from_state(s.state.clone()).state.state_hash()
+                == s.state_hash;
+            // The honest post-hash after `after_seq` accepted commands.
+            let expected = expected_hash_at(&honest, s.after_seq, &genesis_hash);
+            let matches_replay = expected.as_deref() == Some(s.state_hash.as_str());
+            SnapshotReport {
+                after_seq: s.after_seq,
+                self_consistent,
+                matches_replay,
+            }
+        })
+        .collect();
 
     let final_hash = honest
         .last()
         .map(|e| e.post_hash.clone())
-        .unwrap_or_else(|| Engine::new(seed).state.state_hash());
+        .unwrap_or_else(|| genesis_hash.clone());
+
+    let snapshots_ok = snapshot_reports
+        .iter()
+        .all(|r| r.self_consistent && r.matches_replay);
+
+    let ok = length_ok && chain_ok && first_divergence.is_none() && snapshots_ok;
 
     VerifyReport {
-        ok: first_divergence.is_none(),
+        ok,
+        length_ok,
+        chain_ok,
+        committed_total,
+        actual_total,
+        committed_head: committed_head.to_string(),
+        recomputed_head,
         first_divergence,
-        diverging_command,
-        expected_hash,
-        actual_hash,
+        tamper,
+        snapshots: snapshot_reports,
         recomputed_score: score,
         final_hash,
     }
+}
+
+/// The honest state hash after the accepted command whose `seq == after_seq`.
+/// `after_seq == 0` means the genesis (pre-command) state.
+fn expected_hash_at(honest: &[TrailEntry], after_seq: u64, genesis_hash: &str) -> Option<String> {
+    if after_seq == 0 {
+        return Some(genesis_hash.to_string());
+    }
+    honest
+        .iter()
+        .filter(|e| matches!(e.outcome, ApplyOutcome::Accepted { .. }))
+        .find(|e| e.command.seq == after_seq)
+        .map(|e| e.post_hash.clone())
 }
