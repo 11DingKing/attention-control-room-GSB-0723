@@ -21,6 +21,7 @@ pub struct SnapshotRecord {
     pub created_at: String,
 }
 
+#[derive(Clone)]
 pub struct Storage {
     conn: Arc<Mutex<Connection>>,
 }
@@ -203,6 +204,25 @@ impl Storage {
         .optional()
     }
 
+    pub fn get_snapshot_by_id(&self, snap_id: i64) -> Result<Option<SnapshotRecord>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, game_id, snapshot_json, state_hash, command_sequence, created_at FROM snapshots WHERE id = ?1",
+            params![snap_id],
+            |row| {
+                Ok(SnapshotRecord {
+                    id: row.get(0)?,
+                    game_id: row.get(1)?,
+                    snapshot_json: row.get(2)?,
+                    state_hash: row.get(3)?,
+                    command_sequence: row.get::<_, i64>(4)? as u64,
+                    created_at: row.get(5)?,
+                })
+            },
+        )
+        .optional()
+    }
+
     pub fn get_snapshot_by_sequence(&self, game_id: &str, seq: u64) -> Result<Option<SnapshotRecord>, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
@@ -243,6 +263,10 @@ impl Storage {
             params![status, game_id],
         )?;
         Ok(())
+    }
+
+    pub fn conn_lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap()
     }
 }
 

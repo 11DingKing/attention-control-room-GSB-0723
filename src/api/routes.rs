@@ -8,7 +8,6 @@ use tokio::sync::Mutex;
 
 use crate::api::error::{ApiError, ApiResult};
 use crate::api::models::*;
-use crate::engine::audit::{audit_game, compute_game_checksum};
 use crate::engine::simulation::SimulationEngine;
 use crate::engine::snapshot::{create_snapshot, replay_from_snapshot};
 use crate::engine::state::GameState;
@@ -235,31 +234,32 @@ async fn replay_handler(
     Path(game_id): Path<String>,
     Json(req): Json<ReplayRequest>,
 ) -> ApiResult<Json<ReplayResponse>> {
-    let snapshot = if let Some(snap_id) = req.snapshot_id {
-        let raw = state.storage.get_latest_snapshot(&game_id)?;
-        match raw {
-            Some(rec) => {
-                let snap: GameSnapshot = serde_json::from_str(&rec.snapshot_json)?;
-                snap
+    let snapshot = match req.snapshot_id {
+        Some(snap_id) => {
+            let rec = state
+                .storage
+                .get_snapshot_by_id(snap_id)?
+                .ok_or_else(|| ApiError::GameNotFound(format!("snapshot id {} not found", snap_id)))?;
+            if rec.game_id != game_id {
+                return Err(ApiError::InvalidRequest(format!(
+                    "snapshot {} belongs to game {}, not {}",
+                    snap_id, rec.game_id, game_id
+                )));
             }
-            None => {
-                let game = state
-                    .storage
-                    .get_game(&game_id)?
-                    .ok_or_else(|| ApiError::GameNotFound(game_id.clone()))?;
-                let initial_json = state.storage.get_initial_state_json(&game_id)?.unwrap();
-                let st: GameState = serde_json::from_str(&initial_json)?;
-                create_snapshot(&SimulationEngine::from_state(st))
-            }
+            serde_json::from_str::<GameSnapshot>(&rec.snapshot_json)?
         }
-    } else {
-        let game = state
-            .storage
-            .get_game(&game_id)?
-            .ok_or_else(|| ApiError::GameNotFound(game_id.clone()))?;
-        let initial_json = state.storage.get_initial_state_json(&game_id)?.unwrap();
-        let st: GameState = serde_json::from_str(&initial_json)?;
-        create_snapshot(&SimulationEngine::from_state(st))
+        None => {
+            let game = state
+                .storage
+                .get_game(&game_id)?
+                .ok_or_else(|| ApiError::GameNotFound(game_id.clone()))?;
+            let initial_json = state
+                .storage
+                .get_initial_state_json(&game_id)?
+                .ok_or_else(|| ApiError::Internal("initial state missing".to_string()))?;
+            let st: GameState = serde_json::from_str(&initial_json)?;
+            create_snapshot(&SimulationEngine::from_state(st))
+        }
     };
 
     let commands: Vec<Command> = req.commands.iter().map(|c| c.to_command()).collect();
@@ -285,43 +285,72 @@ async fn audit_handler(
         .ok_or_else(|| ApiError::GameNotFound(game_id.clone()))?;
 
     let raw_cmds = state.storage.get_commands(&game_id)?;
-    let mut commands = Vec::new();
-    let mut logged = Vec::new();
-    for (seq, cmd_json, result_json, _hash, sim_tick) in &raw_cmds {
+
+    let mut recompute = SimulationEngine::new(game.seed);
+    let initial_hash = recompute.state_hash();
+
+    let mut tamper_locations: Vec<TamperInfo> = Vec::new();
+    let mut accepted = 0u64;
+    let mut rejected = 0u64;
+
+    for (seq, cmd_json, result_json, persisted_hash, _sim_tick) in &raw_cmds {
         let cmd: Command = serde_json::from_str(cmd_json)?;
-        let res: CommandResult = serde_json::from_str(result_json)?;
-        commands.push(cmd.clone());
-        logged.push(LoggedCommand {
-            sequence: *seq,
-            command: cmd,
-            result: res,
-            sim_tick_after: *sim_tick,
-        });
+        let persisted_result: CommandResult = serde_json::from_str(result_json)?;
+
+        let computed_result = recompute.submit_command(cmd.clone());
+        let computed_hash = recompute.state_hash();
+
+        let result_mismatch = computed_result != persisted_result;
+        let hash_mismatch = computed_hash != *persisted_hash;
+
+        if result_mismatch || hash_mismatch {
+            let tamper_kind = if result_mismatch && hash_mismatch {
+                "result_and_hash"
+            } else if result_mismatch {
+                "result"
+            } else {
+                "hash"
+            };
+            tamper_locations.push(TamperInfo {
+                command_sequence: *seq,
+                command_type: format!("{:?}", cmd.command_type()),
+                command_tick: cmd.tick(),
+                issue: if result_mismatch && hash_mismatch {
+                    "Command result and state hash both differ from recomputation".to_string()
+                } else if result_mismatch {
+                    "Persisted command result differs from deterministic recomputation".to_string()
+                } else {
+                    "Persisted state hash differs from deterministic recomputation".to_string()
+                },
+                tamper_kind: tamper_kind.to_string(),
+                recorded_result: Some(format!("{:?}", persisted_result)),
+                expected_result: Some(format!("{:?}", computed_result)),
+                recorded_hash: Some(persisted_hash.clone()),
+                expected_hash: Some(computed_hash.clone()),
+            });
+        }
+
+        match &persisted_result {
+            CommandResult::Accepted => accepted += 1,
+            CommandResult::Rejected(_) => rejected += 1,
+        }
     }
 
-    let report = audit_game(game.seed, &commands);
-
-    let tamper_locations: Vec<TamperInfo> = report
-        .tamper_locations
-        .iter()
-        .map(|t| TamperInfo {
-            command_sequence: t.command_sequence,
-            command_type: format!("{:?}", t.command.command_type()),
-            command_tick: t.command.tick(),
-            issue: format!("Result mismatch: recorded {:?}, computed differently", t.recorded_result),
-        })
-        .collect();
+    let final_hash = recompute.state_hash();
+    let score = recompute.score();
+    let first_tamper_at = tamper_locations.first().map(|t| t.command_sequence);
 
     Ok(Json(AuditResponse {
-        valid: report.valid,
-        seed: report.seed,
-        initial_hash: report.initial_hash,
-        final_hash: report.final_hash,
-        total_commands: report.total_commands,
-        accepted_commands: report.accepted_commands,
-        rejected_commands: report.rejected_commands,
+        valid: tamper_locations.is_empty(),
+        seed: game.seed,
+        initial_hash,
+        final_hash,
+        total_commands: raw_cmds.len() as u64,
+        accepted_commands: accepted,
+        rejected_commands: rejected,
         tamper_locations,
-        score: report.score,
+        first_tamper_at,
+        score,
         disclaimer: DISCLAIMER.to_string(),
     }))
 }
@@ -336,18 +365,41 @@ async fn checksum_handler(
         .ok_or_else(|| ApiError::GameNotFound(game_id.clone()))?;
 
     let raw_cmds = state.storage.get_commands(&game_id)?;
-    let commands: Vec<Command> = raw_cmds
-        .iter()
-        .map(|(_, json, _, _, _)| serde_json::from_str(json))
-        .collect::<Result<_, _>>()?;
 
-    let checksum = compute_game_checksum(game.seed, &commands);
+    let checksum = if raw_cmds.is_empty() {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"GAME_CHECKSUM_V1|");
+        h.update(game.seed.to_le_bytes());
+        h.update(b"|");
+        let mut eng = SimulationEngine::new(game.seed);
+        h.update(eng.state_hash().as_bytes());
+        hex::encode(h.finalize())
+    } else {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"GAME_CHECKSUM_V1|");
+        h.update(game.seed.to_le_bytes());
+        h.update(b"|");
 
-    let engines = state.engines.lock().await;
-    let state_hash = engines
-        .get(&game_id)
-        .map(|e| e.state_hash())
-        .unwrap_or_default();
+        let mut eng = SimulationEngine::new(game.seed);
+        for (_seq, cmd_json, _result_json, _hash, _tick) in &raw_cmds {
+            let cmd: Command = serde_json::from_str(cmd_json)?;
+            eng.submit_command(cmd);
+            h.update(eng.state_hash().as_bytes());
+            h.update(b"|");
+        }
+        h.update(eng.state_hash().as_bytes());
+        hex::encode(h.finalize())
+    };
+
+    let state_hash = if let Some(final_hash) = &game.final_state_hash {
+        final_hash.clone()
+    } else if let Some((_, _, _, last_hash, _)) = raw_cmds.last() {
+        last_hash.clone()
+    } else {
+        SimulationEngine::new(game.seed).state_hash()
+    };
 
     Ok(Json(ChecksumResponse {
         game_id,

@@ -131,6 +131,7 @@ pub struct AuditResponse {
     pub accepted_commands: u64,
     pub rejected_commands: u64,
     pub tamper_locations: Vec<TamperInfo>,
+    pub first_tamper_at: Option<u64>,
     pub score: ScoreBreakdown,
     pub disclaimer: String,
 }
@@ -141,6 +142,11 @@ pub struct TamperInfo {
     pub command_type: String,
     pub command_tick: u64,
     pub issue: String,
+    pub tamper_kind: String,
+    pub recorded_result: Option<String>,
+    pub expected_result: Option<String>,
+    pub recorded_hash: Option<String>,
+    pub expected_hash: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
